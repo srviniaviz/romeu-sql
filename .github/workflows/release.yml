@@ -157,3 +157,67 @@ jobs:
           releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: false
           prerelease: false
+
+  build-linux:
+    name: Build Linux release
+    needs: [prepare, build-windows]
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Read release notes
+        id: notes
+        shell: bash
+        run: |
+          notes_path="release-notes/v${{ needs.prepare.outputs.version }}.md"
+          if [[ ! -f "$notes_path" ]]; then
+            notes_path="release-notes/TEMPLATE.md"
+          fi
+          {
+            echo "body<<ROMEUSQL_RELEASE_NOTES"
+            cat "$notes_path"
+            echo
+            echo "ROMEUSQL_RELEASE_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
+      # Runs after the Windows job, so the release already exists and
+      # tauri-action only uploads the .deb, .rpm and .AppImage assets to it.
+      - name: Build and upload Linux bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          tagName: ${{ needs.prepare.outputs.tag }}
+          releaseName: Romeu SQL ${{ needs.prepare.outputs.version }}
+          releaseBody: ${{ steps.notes.outputs.body }}
+          releaseDraft: false
+          prerelease: false
