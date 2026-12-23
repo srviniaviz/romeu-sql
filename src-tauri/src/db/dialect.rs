@@ -590,9 +590,9 @@ pub fn database_size(connection: &ConnectionInput) -> String {
 pub fn list_cluster_users(connection: &ConnectionInput) -> String {
     match connection.engine {
         DbEngine::Postgres => "SELECT rolname as name, CASE WHEN rolcanlogin THEN 'login role' ELSE 'group role' END as role, rolcanlogin as \"canLogin\", rolsuper as \"isAdmin\" FROM pg_roles ORDER BY rolname ASC".into(),
-        DbEngine::Mysql => "SELECT User as name, Host as role, true as canLogin, Super_priv = 'Y' as isAdmin FROM mysql.user ORDER BY User ASC, Host ASC".into(),
+        DbEngine::Mysql => "SELECT CAST(User AS CHAR) as name, CAST(Host AS CHAR) as role, true as canLogin, Super_priv = 'Y' as isAdmin FROM mysql.user ORDER BY User ASC, Host ASC".into(),
         DbEngine::Sqlite => "SELECT 'local file' as name, 'owner' as role, 1 as canLogin, 1 as isAdmin".into(),
-        DbEngine::Sqlserver => "SELECT name, type_desc as role, CASE WHEN type IN ('S', 'U', 'G') THEN 1 ELSE 0 END as canLogin, IS_SRVROLEMEMBER('sysadmin', name) as isAdmin FROM sys.server_principals WHERE type IN ('S', 'U', 'G') ORDER BY name ASC".into(),
+        DbEngine::Sqlserver => "SELECT name, type_desc as role, CASE WHEN is_disabled = 0 THEN 1 ELSE 0 END as canLogin, IS_SRVROLEMEMBER('sysadmin', name) as isAdmin FROM sys.server_principals WHERE type IN ('S', 'U', 'G') ORDER BY name ASC".into(),
     }
 }
 
@@ -602,6 +602,102 @@ pub fn list_cluster_permissions(connection: &ConnectionInput) -> String {
         DbEngine::Mysql => "SELECT Grantee as principal, Table_schema as objectName, Privilege_type as privilege FROM information_schema.schema_privileges ORDER BY Grantee, Table_schema, Privilege_type".into(),
         DbEngine::Sqlite => "SELECT 'local file' as principal, 'database file' as objectName, 'read/write' as privilege".into(),
         DbEngine::Sqlserver => "SELECT USER_NAME(grantee_principal_id) as principal, DB_NAME() as objectName, permission_name as privilege FROM sys.database_permissions ORDER BY principal, permission_name".into(),
+    }
+}
+
+fn mysql_grantee(user: &str, host: &str) -> String {
+    let text = |value: &str| value.replace('\\', "\\\\").replace('\'', "''");
+    format!(
+        "CAST(GRANTEE AS BINARY) = CAST(CONCAT('''', '{}', '''@''', '{}', '''') AS BINARY)",
+        text(user),
+        text(host)
+    )
+}
+
+/// Names every server-wide privilege of a MySQL user. Removing admin revokes them one by one,
+/// because on MySQL 8 `REVOKE ALL PRIVILEGES ON *.*` also drops the grants on each database.
+pub fn list_global_privileges(
+    connection: &ConnectionInput,
+    user: &str,
+    host: &str,
+) -> Result<String, String> {
+    match connection.engine {
+        DbEngine::Mysql => Ok(format!(
+            "SELECT PRIVILEGE_TYPE as privilege FROM information_schema.USER_PRIVILEGES WHERE {} AND PRIVILEGE_TYPE <> 'USAGE'",
+            mysql_grantee(user, host)
+        )),
+        _ => Err("Global privileges are only available for MySQL.".into()),
+    }
+}
+
+/// Lists what the user editor can change: direct grants only, because access inherited
+/// from PUBLIC or another role would stay after a REVOKE. When `public` has no table or
+/// sequence yet, the default privileges of the connected user answer for them.
+pub fn list_role_permissions(
+    connection: &ConnectionInput,
+    role_name: &str,
+    host: &str,
+) -> Result<String, String> {
+    match connection.engine {
+        DbEngine::Postgres => Ok(format!(
+            r#"WITH target AS (
+  SELECT oid FROM pg_roles WHERE rolname = '{}'
+), objects(kind, acl) AS (
+  SELECT 'database', COALESCE(datacl, acldefault('d', datdba)) FROM pg_database WHERE datname = current_database()
+  UNION ALL
+  SELECT 'schema', COALESCE(nspacl, acldefault('n', nspowner)) FROM pg_namespace WHERE nspname = 'public'
+  UNION ALL
+  SELECT 'table', COALESCE(c.relacl, acldefault('r', c.relowner)) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r', 'v', 'm', 'f', 'p')
+  UNION ALL
+  SELECT 'sequence', COALESCE(c.relacl, acldefault('s', c.relowner)) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'S'
+), defaults(kind, acl) AS (
+  SELECT CASE d.defaclobjtype WHEN 'S' THEN 'sequence' ELSE 'table' END, d.defaclacl FROM pg_default_acl d JOIN pg_namespace n ON n.oid = d.defaclnamespace JOIN pg_roles r ON r.oid = d.defaclrole WHERE n.nspname = 'public' AND r.rolname = current_user AND d.defaclobjtype IN ('r', 'S')
+), sources AS (
+  SELECT kind, acl FROM objects
+  UNION ALL
+  SELECT kind, acl FROM defaults d WHERE NOT EXISTS (SELECT 1 FROM objects o WHERE o.kind = d.kind)
+), wanted(permission, kind, privilege) AS (
+  VALUES ('connect', 'database', 'CONNECT'), ('schemaUsage', 'schema', 'USAGE'), ('schemaCreate', 'schema', 'CREATE'),
+    ('select', 'table', 'SELECT'), ('insert', 'table', 'INSERT'), ('update', 'table', 'UPDATE'), ('delete', 'table', 'DELETE'),
+    ('truncate', 'table', 'TRUNCATE'), ('references', 'table', 'REFERENCES'), ('trigger', 'table', 'TRIGGER'),
+    ('sequences', 'sequence', 'USAGE'), ('sequences', 'sequence', 'SELECT'), ('sequences', 'sequence', 'UPDATE')
+), checks AS (
+  SELECT w.permission, EXISTS (SELECT 1 FROM aclexplode(s.acl) a JOIN target t ON t.oid = a.grantee WHERE a.privilege_type = w.privilege) as held
+  FROM wanted w JOIN sources s ON s.kind = w.kind
+)
+SELECT permission, bool_and(held) as granted, bool_or(held) AND NOT bool_and(held) as partial FROM checks GROUP BY permission"#,
+            role_name.replace('\'', "''")
+        )),
+        DbEngine::Mysql => {
+            let grantee = mysql_grantee(role_name, host);
+            // `_` and `%` are wildcards in a grant, so one database can be spelled escaped or not.
+            // The server applies the escaped entry when both exist, so that is the one to read.
+            let escaped = r"REPLACE(REPLACE(DATABASE(), '_', '\\_'), '%', '\\%')";
+            Ok(format!(
+                r#"SELECT w.permission,
+  EXISTS (SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES WHERE {grantee} AND TABLE_SCHEMA = s.scope AND PRIVILEGE_TYPE = w.privilege) as granted,
+  EXISTS (SELECT 1 FROM information_schema.USER_PRIVILEGES WHERE {grantee} AND PRIVILEGE_TYPE = w.privilege) as `global`,
+  s.scope
+FROM (
+  SELECT 'schemaCreate' as permission, 'CREATE' as privilege UNION ALL SELECT 'select', 'SELECT' UNION ALL SELECT 'insert', 'INSERT'
+  UNION ALL SELECT 'update', 'UPDATE' UNION ALL SELECT 'delete', 'DELETE' UNION ALL SELECT 'references', 'REFERENCES' UNION ALL SELECT 'trigger', 'TRIGGER'
+) w CROSS JOIN (
+  SELECT CASE WHEN EXISTS (SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES WHERE {grantee} AND TABLE_SCHEMA = DATABASE())
+    AND NOT EXISTS (SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES WHERE {grantee} AND TABLE_SCHEMA = {escaped})
+    THEN DATABASE() ELSE {escaped} END as scope
+) s"#
+            ))
+        }
+        DbEngine::Sqlserver => Ok(format!(
+            r#"SELECT w.permission, CAST(CASE WHEN EXISTS (
+  SELECT 1 FROM sys.database_permissions p JOIN sys.database_principals u ON u.principal_id = p.grantee_principal_id
+  WHERE u.name = N'{}' AND p.state IN ('G', 'W') AND p.permission_name = w.privilege
+    AND ((w.privilege = 'CONNECT' AND p.class = 0) OR (w.privilege <> 'CONNECT' AND p.class = 3 AND p.major_id = SCHEMA_ID('dbo')))
+) THEN 1 ELSE 0 END AS bit) as granted
+FROM (VALUES ('connect', 'CONNECT'), ('select', 'SELECT'), ('insert', 'INSERT'), ('update', 'UPDATE'), ('delete', 'DELETE'), ('references', 'REFERENCES')) w(permission, privilege)"#,
+            role_name.replace('\'', "''")
+        )),
+        DbEngine::Sqlite => Err("SQLite has no users or permissions.".into()),
     }
 }
 

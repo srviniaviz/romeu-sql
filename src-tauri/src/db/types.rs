@@ -156,6 +156,16 @@ pub struct ClusterPermissionInfo {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RolePermissionInfo {
+    pub permission: String,
+    pub granted: bool,
+    pub partial: bool,
+    pub global: bool,
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeleteCascadeImpact {
     pub constraint_name: String,
     pub source_table: String,

@@ -4,8 +4,8 @@ use super::types::{
     BenchmarkAnalyzeResult, BenchmarkNote, BenchmarkProgress, BenchmarkTableResult,
     ClusterPermissionInfo, ClusterUserInfo, ColumnInfo, ConnectionInput, DbEngine,
     DeleteCascadeImpact, ExportFormat, ExportResult, ForeignKeyInfo, IndexInfo, JsonRow,
-    RowQueryOptions, SchemaDiagramColumn, SchemaDiagramForeignKey, SchemaDiagramMetadata,
-    SlowQueries, SlowQueryOrder, SlowQueryStatus, TableInfo,
+    RolePermissionInfo, RowQueryOptions, SchemaDiagramColumn, SchemaDiagramForeignKey,
+    SchemaDiagramMetadata, SlowQueries, SlowQueryOrder, SlowQueryStatus, TableInfo,
 };
 use crate::mcp::validate_read_only_sql;
 use futures_util::future::join_all;
@@ -512,6 +512,49 @@ pub async fn db_list_cluster_permissions(
             .select(&connection, &dialect::list_cluster_permissions(&connection))
             .await?;
         Ok(rows.iter().map(normalize_cluster_permission).collect())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn db_list_role_permissions(
+    state: State<'_, DbPoolState>,
+    connection: ConnectionInput,
+    query_timeout_ms: Option<u64>,
+    role_name: String,
+    host: String,
+) -> DbResult<Vec<RolePermissionInfo>> {
+    with_query_timeout(query_timeout_ms, async {
+        let rows = state
+            .select(
+                &connection,
+                &dialect::list_role_permissions(&connection, &role_name, &host)?,
+            )
+            .await?;
+        Ok(rows.iter().map(normalize_role_permission).collect())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn db_list_global_privileges(
+    state: State<'_, DbPoolState>,
+    connection: ConnectionInput,
+    query_timeout_ms: Option<u64>,
+    user: String,
+    host: String,
+) -> DbResult<Vec<String>> {
+    with_query_timeout(query_timeout_ms, async {
+        let rows = state
+            .select(
+                &connection,
+                &dialect::list_global_privileges(&connection, &user, &host)?,
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| get_string(row, &["privilege"]))
+            .collect())
     })
     .await
 }
@@ -1053,6 +1096,16 @@ fn normalize_cluster_permission(row: &JsonRow) -> ClusterPermissionInfo {
                 "permission",
             ],
         ),
+    }
+}
+
+fn normalize_role_permission(row: &JsonRow) -> RolePermissionInfo {
+    RolePermissionInfo {
+        permission: get_string(row, &["permission"]),
+        granted: get_bool(row, &["granted"]).unwrap_or(false),
+        partial: get_bool(row, &["partial"]).unwrap_or(false),
+        global: get_bool(row, &["global"]).unwrap_or(false),
+        scope: Some(get_string(row, &["scope"])).filter(|scope| !scope.is_empty()),
     }
 }
 

@@ -616,6 +616,9 @@
     "rows": "Rows",
     "previous_page": "Previous page",
     "next_page": "Next page",
+    "global_permission": "Also granted on every database.",
+    "privilege_on": "{{privilege}} on {{target}}.",
+    "partial_permission": "Granted on some objects only.",
     "permission_labels": {
       "connect": "Connect database",
       "schemaUsage": "Use public schema",

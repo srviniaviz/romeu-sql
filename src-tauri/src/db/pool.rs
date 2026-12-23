@@ -1086,4 +1086,233 @@ mod tests {
             .await
             .expect("drop test table");
     }
+
+    async fn run_all(state: &DbPoolState, connection: &ConnectionInput, statements: &[&str]) {
+        for sql in statements {
+            state.execute(connection, sql, &[]).await.expect(sql);
+        }
+    }
+
+    /// Returns the permissions held on every object, then the ones held on some only.
+    async fn role_permissions(
+        state: &DbPoolState,
+        connection: &ConnectionInput,
+    ) -> (Vec<String>, Vec<String>) {
+        let sql = crate::db::dialect::list_role_permissions(connection, "romeu_sql_o'role", "")
+            .expect("postgres is supported");
+        let rows = state.select(connection, &sql).await.expect("permissions");
+        assert_eq!(rows.len(), 11, "every permission must be answered");
+        let names = |key: &str| {
+            let mut names: Vec<String> = rows
+                .iter()
+                .filter(|row| row[key] == json!(true))
+                .map(|row| row["permission"].as_str().unwrap().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        (names("granted"), names("partial"))
+    }
+
+    #[tokio::test]
+    async fn postgres_pool_reads_back_role_permissions() {
+        let Some(admin) = postgres_connection_from_env() else {
+            return;
+        };
+        let state = DbPoolState::new();
+        // Schema-wide grants would reach the other tests' tables, so this runs in its own database.
+        let cleanup = [
+            "DROP DATABASE IF EXISTS romeu_sql_roles WITH (FORCE)",
+            "DROP ROLE IF EXISTS \"romeu_sql_o'role\"",
+        ];
+        run_all(&state, &admin, &cleanup).await;
+        run_all(
+            &state,
+            &admin,
+            &[
+                "CREATE DATABASE romeu_sql_roles",
+                "CREATE ROLE \"romeu_sql_o'role\"",
+            ],
+        )
+        .await;
+        let connection = ConnectionInput {
+            database: "romeu_sql_roles".into(),
+            ..admin.clone()
+        };
+        let none = Vec::<String>::new();
+
+        run_all(
+            &state,
+            &connection,
+            &[
+                "CREATE TABLE first_items (id INT)",
+                "GRANT CONNECT ON DATABASE romeu_sql_roles TO \"romeu_sql_o'role\"",
+                "GRANT SELECT, DELETE ON ALL TABLES IN SCHEMA public TO \"romeu_sql_o'role\"",
+                // No sequence exists, so only the default privileges can hold this one.
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO \"romeu_sql_o'role\"",
+            ],
+        )
+        .await;
+        let (granted, partial) = role_permissions(&state, &connection).await;
+        assert_eq!(granted, ["connect", "delete", "select", "sequences"]);
+        assert_eq!(partial, none);
+
+        run_all(
+            &state,
+            &connection,
+            &[
+                "REVOKE DELETE ON ALL TABLES IN SCHEMA public FROM \"romeu_sql_o'role\"",
+                "CREATE TABLE second_items (id INT)",
+            ],
+        )
+        .await;
+        let (granted, partial) = role_permissions(&state, &connection).await;
+        assert_eq!(granted, ["connect", "sequences"]);
+        assert_eq!(partial, ["select"]);
+
+        run_all(&state, &admin, &cleanup).await;
+    }
+
+    #[tokio::test]
+    async fn mysql_pool_reads_back_role_permissions_when_enabled() {
+        let Ok(port) = std::env::var("ROMEU_SQL_TEST_MYSQL_PORT") else {
+            return;
+        };
+        let admin = ConnectionInput {
+            engine: DbEngine::Mysql,
+            host: "127.0.0.1".into(),
+            port,
+            database: "mysql".into(),
+            username: "root".into(),
+            password: Some("root".into()),
+            ssl_mode: None,
+            ssl_root_cert: None,
+            production: false,
+            write_confirmed: false,
+        };
+        let state = DbPoolState::new();
+        let cleanup = [
+            "DROP DATABASE IF EXISTS romeu_sql_roles",
+            r"DROP USER IF EXISTS 'romeu_o''r\\ole'@'%'",
+        ];
+        run_all(&state, &admin, &cleanup).await;
+        run_all(
+            &state,
+            &admin,
+            &[
+                "CREATE DATABASE romeu_sql_roles",
+                r"CREATE USER 'romeu_o''r\\ole'@'%' IDENTIFIED BY 'x'",
+            ],
+        )
+        .await;
+        let connection = ConnectionInput {
+            database: "romeu_sql_roles".into(),
+            ..admin.clone()
+        };
+        let read = || async {
+            let sql = crate::db::dialect::list_role_permissions(&connection, r"romeu_o'r\ole", "%")
+                .expect("mysql is supported");
+            let rows = state.select(&connection, &sql).await.expect("permissions");
+            assert_eq!(rows.len(), 7, "every permission must be answered");
+            let names = |key: &str| {
+                let mut names: Vec<String> = rows
+                    .iter()
+                    .filter(|row| row[key] == json!(1))
+                    .map(|row| row["permission"].as_str().unwrap().to_string())
+                    .collect();
+                names.sort();
+                names
+            };
+            let scope = rows[0]["scope"].as_str().unwrap().to_string();
+            (names("granted"), names("global"), scope)
+        };
+        let none = Vec::<String>::new();
+
+        let escaped = r"romeu\_sql\_roles";
+        assert_eq!(read().await, (none.clone(), none, escaped.to_string()));
+
+        run_all(
+            &state,
+            &connection,
+            &[
+                r"GRANT SELECT, DELETE ON `romeu_sql_roles`.* TO 'romeu_o''r\\ole'@'%'",
+                r"GRANT INSERT ON *.* TO 'romeu_o''r\\ole'@'%'",
+            ],
+        )
+        .await;
+        let (granted, global, scope) = read().await;
+        assert_eq!(granted, ["delete", "select"]);
+        assert_eq!(global, ["insert"]);
+        assert_eq!(scope, "romeu_sql_roles");
+
+        // Leaving admin must keep what was granted on this database.
+        run_all(
+            &state,
+            &connection,
+            &[
+                r"REVOKE DELETE ON `romeu_sql_roles`.* FROM 'romeu_o''r\\ole'@'%'",
+                r"GRANT ALL PRIVILEGES ON *.* TO 'romeu_o''r\\ole'@'%' WITH GRANT OPTION",
+            ],
+        )
+        .await;
+        let sql = crate::db::dialect::list_global_privileges(&connection, r"romeu_o'r\ole", "%")
+            .expect("mysql is supported");
+        let privileges: Vec<String> = state
+            .select(&connection, &sql)
+            .await
+            .expect("global privileges")
+            .iter()
+            .map(|row| row["privilege"].as_str().unwrap().to_string())
+            .collect();
+        let revoke = format!(
+            r"REVOKE {} ON *.* FROM 'romeu_o''r\\ole'@'%'",
+            privileges.join(", ")
+        );
+        run_all(
+            &state,
+            &connection,
+            &[
+                &revoke,
+                r"REVOKE GRANT OPTION ON *.* FROM 'romeu_o''r\\ole'@'%'",
+            ],
+        )
+        .await;
+        let (granted, global, _) = read().await;
+        assert_eq!(granted, ["select"]);
+        assert!(global.is_empty());
+
+        // The escaped entry hides the other one on the server, so it is the one to show.
+        run_all(
+            &state,
+            &connection,
+            &[r"GRANT UPDATE ON `romeu\_sql\_roles`.* TO 'romeu_o''r\\ole'@'%'"],
+        )
+        .await;
+        let (granted, _, scope) = read().await;
+        assert_eq!(granted, ["update"]);
+        assert_eq!(scope, escaped);
+
+        let users = crate::db::dialect::list_cluster_users(&connection);
+        let users = state.select(&connection, &users).await.expect("users");
+        assert!(users
+            .iter()
+            .any(|row| row["name"] == json!(r"romeu_o'r\ole") && row["role"] == json!("%")));
+
+        let permissions = crate::db::dialect::list_cluster_permissions(&connection);
+        let permissions = state.select(&connection, &permissions).await.expect("list");
+        assert!(permissions
+            .iter()
+            .any(|row| row["principal"] == json!(r"'romeu_o'r\ole'@'%'")));
+
+        let permissions = crate::db::dialect::list_cluster_permissions(&connection);
+        let permissions = state
+            .select(&connection, &permissions)
+            .await
+            .expect("permission list");
+        assert!(permissions
+            .iter()
+            .any(|row| row["principal"] == json!(r"'romeu_o'r\ole'@'%'")));
+
+        run_all(&state, &admin, &cleanup).await;
+    }
 }

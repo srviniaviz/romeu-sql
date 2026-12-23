@@ -39,11 +39,31 @@ import {
 import { SqlEditor } from "@/components/ui/SqlEditor";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { Connection } from "@/lib/useConnections";
-import type { ClusterUserInfo } from "@/domain/database/types";
+import type { ClusterUserInfo, UserPermission } from "@/domain/database/types";
+import {
+  buildMysqlPermissionSql,
+  buildPostgresPermissionSql,
+  buildSqlServerPermissionSql,
+  matchingPreset,
+  mysqlAccount,
+  NO_PERMISSIONS,
+  presetPermissions,
+  privilegeName,
+  quoteDouble,
+  quoteMysqlString,
+  quoteSingle,
+  quoteSqlServerIdentifier,
+  supportedPermissions,
+  toRolePermissions,
+  type PermissionPreset,
+  type RolePermissions,
+} from "@/domain/database/rolePermissions";
 import {
   executeSql,
   listClusterPermissions,
   listClusterUsers,
+  listGlobalPrivileges,
+  listRolePermissions,
 } from "@/domain/database/service";
 
 interface Props {
@@ -54,74 +74,15 @@ interface Props {
 
 interface UserEditorState {
   mode: "create" | "edit";
-  originalName?: string;
+  /** The user as last read from the server, to save only what changed. */
+  original?: ClusterUserInfo & { permissions: RolePermissions };
   username: string;
   host: string;
   password: string;
   canLogin: boolean;
   isAdmin: boolean;
   roleInfo: string;
-  permissionPreset: PermissionPreset;
-  permissions: UserPermission[];
-}
-
-type PermissionPreset = "viewer" | "editor" | "admin" | "custom";
-type UserPermission =
-  | "connect"
-  | "schemaUsage"
-  | "schemaCreate"
-  | "select"
-  | "insert"
-  | "update"
-  | "delete"
-  | "truncate"
-  | "references"
-  | "trigger"
-  | "sequences";
-
-const PERMISSION_OPTIONS: Array<{ value: UserPermission; labelKey: string; descriptionKey: string }> = [
-  { value: "connect", labelKey: "connect", descriptionKey: "connect" },
-  { value: "schemaUsage", labelKey: "schemaUsage", descriptionKey: "schemaUsage" },
-  { value: "schemaCreate", labelKey: "schemaCreate", descriptionKey: "schemaCreate" },
-  { value: "select", labelKey: "select", descriptionKey: "select" },
-  { value: "insert", labelKey: "insert", descriptionKey: "insert" },
-  { value: "update", labelKey: "update", descriptionKey: "update" },
-  { value: "delete", labelKey: "delete", descriptionKey: "delete" },
-  { value: "truncate", labelKey: "truncate", descriptionKey: "truncate" },
-  { value: "references", labelKey: "references", descriptionKey: "references" },
-  { value: "trigger", labelKey: "trigger", descriptionKey: "trigger" },
-  { value: "sequences", labelKey: "sequences", descriptionKey: "sequences" },
-];
-
-const PRESET_PERMISSIONS: Record<PermissionPreset, UserPermission[]> = {
-  viewer: ["connect", "schemaUsage", "select"],
-  editor: ["connect", "schemaUsage", "select", "insert", "update", "delete", "sequences"],
-  admin: [
-    "connect",
-    "schemaUsage",
-    "schemaCreate",
-    "select",
-    "insert",
-    "update",
-    "delete",
-    "truncate",
-    "references",
-    "trigger",
-    "sequences",
-  ],
-  custom: ["connect", "schemaUsage"],
-};
-
-function quoteDouble(value: string) {
-  return `"${value.replace(/"/g, '""')}"`;
-}
-
-function quoteSingle(value: string) {
-  return `'${value.replace(/'/g, "''")}'`;
-}
-
-function quoteSqlServerIdentifier(value: string) {
-  return `[${value.replace(/]/g, "]]")}]`;
+  permissions: RolePermissions;
 }
 
 function adminTemplate(connection: Connection) {
@@ -140,36 +101,6 @@ function adminTemplate(connection: Connection) {
   return "-- SQLite does not have cluster users. Use file permissions outside the database.";
 }
 
-function buildPostgresPermissionSql(connection: Connection, username: string, state: UserEditorState) {
-  const role = quoteDouble(username);
-  const database = quoteDouble(connection.database || "postgres");
-  const statements: string[] = [];
-  const tablePrivileges: string[] = [];
-
-  if (state.permissions.includes("connect")) {
-    statements.push(`GRANT CONNECT ON DATABASE ${database} TO ${role};`);
-  }
-  if (state.permissions.includes("schemaUsage")) {
-    statements.push(`GRANT USAGE ON SCHEMA public TO ${role};`);
-  }
-  if (state.permissions.includes("schemaCreate")) {
-    statements.push(`GRANT CREATE ON SCHEMA public TO ${role};`);
-  }
-  for (const privilege of ["select", "insert", "update", "delete", "truncate", "references", "trigger"] as const) {
-    if (state.permissions.includes(privilege)) tablePrivileges.push(privilege.toUpperCase());
-  }
-  if (tablePrivileges.length) {
-    statements.push(`GRANT ${tablePrivileges.join(", ")} ON ALL TABLES IN SCHEMA public TO ${role};`);
-    statements.push(`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ${tablePrivileges.join(", ")} ON TABLES TO ${role};`);
-  }
-  if (state.permissions.includes("sequences")) {
-    statements.push(`GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO ${role};`);
-    statements.push(`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO ${role};`);
-  }
-
-  return statements;
-}
-
 function buildCreateUserSql(connection: Connection, state: UserEditorState) {
   const username = state.username.trim();
   const host = state.host.trim() || "%";
@@ -180,19 +111,17 @@ function buildCreateUserSql(connection: Connection, state: UserEditorState) {
     if (password) attrs.push(`PASSWORD ${quoteSingle(password)}`);
     return [
       `CREATE ROLE ${quoteDouble(username)} WITH ${attrs.join(" ")};`,
-      ...buildPostgresPermissionSql(connection, username, state),
+      ...buildPostgresPermissionSql(connection.database || "postgres", username, NO_PERMISSIONS, state.permissions),
     ].join("\n");
   }
 
   if (connection.type === "mysql") {
-    const statements = [
-      `CREATE USER ${quoteSingle(username)}@${quoteSingle(host)} IDENTIFIED BY ${quoteSingle(password || "change-me")};`,
-    ];
-    if (state.isAdmin) {
-      statements.push(`GRANT ALL PRIVILEGES ON *.* TO ${quoteSingle(username)}@${quoteSingle(host)} WITH GRANT OPTION;`);
-      statements.push("FLUSH PRIVILEGES;");
-    }
-    return statements.join("\n");
+    const account = mysqlAccount(username, host);
+    return [
+      `CREATE USER ${account} IDENTIFIED BY ${quoteMysqlString(password || "change-me")};`,
+      ...(state.isAdmin ? [`GRANT ALL PRIVILEGES ON *.* TO ${account} WITH GRANT OPTION;`] : []),
+      ...buildMysqlPermissionSql(connection.database, account, NO_PERMISSIONS, state.permissions),
+    ].join("\n");
   }
 
   if (connection.type === "sqlserver") {
@@ -202,77 +131,82 @@ function buildCreateUserSql(connection: Connection, state: UserEditorState) {
     ];
     if (!state.canLogin) statements.push(`ALTER LOGIN ${quoteSqlServerIdentifier(username)} DISABLE;`);
     if (state.isAdmin) statements.push(`ALTER SERVER ROLE [sysadmin] ADD MEMBER ${quoteSqlServerIdentifier(username)};`);
+    statements.push(...buildSqlServerPermissionSql(username, NO_PERMISSIONS, state.permissions));
     return statements.join("\n");
   }
 
   return "";
 }
 
-function buildEditUserSql(connection: Connection, state: UserEditorState) {
-  const username = state.originalName || state.username.trim();
+function buildEditUserSql(connection: Connection, state: UserEditorState, globalPrivileges: string[]) {
+  const username = state.original?.name || state.username.trim();
   const host = state.host.trim() || state.roleInfo || "%";
+  const loginChanged = state.canLogin !== state.original?.canLogin;
+  const adminChanged = state.isAdmin !== state.original?.isAdmin;
+  const before = state.original?.permissions ?? NO_PERMISSIONS;
 
   if (connection.type === "postgres") {
-    const attrs = [state.canLogin ? "LOGIN" : "NOLOGIN", state.isAdmin ? "SUPERUSER" : "NOSUPERUSER"];
+    const attrs: string[] = [];
+    if (loginChanged) attrs.push(state.canLogin ? "LOGIN" : "NOLOGIN");
+    if (adminChanged) attrs.push(state.isAdmin ? "SUPERUSER" : "NOSUPERUSER");
     if (state.password) attrs.push(`PASSWORD ${quoteSingle(state.password)}`);
     return [
-      `ALTER ROLE ${quoteDouble(username)} WITH ${attrs.join(" ")};`,
-      ...buildPostgresPermissionSql(connection, username, state),
+      ...(attrs.length ? [`ALTER ROLE ${quoteDouble(username)} WITH ${attrs.join(" ")};`] : []),
+      ...buildPostgresPermissionSql(connection.database || "postgres", username, before, state.permissions),
     ].join("\n");
   }
 
   if (connection.type === "mysql") {
-    const statements = [];
-    if (state.password) {
-      statements.push(`ALTER USER ${quoteSingle(username)}@${quoteSingle(host)} IDENTIFIED BY ${quoteSingle(state.password)};`);
+    const account = mysqlAccount(username, host);
+    const statements: string[] = [];
+    if (state.password) statements.push(`ALTER USER ${account} IDENTIFIED BY ${quoteMysqlString(state.password)};`);
+    if (adminChanged && state.isAdmin) {
+      statements.push(`GRANT ALL PRIVILEGES ON *.* TO ${account} WITH GRANT OPTION;`);
+    } else if (adminChanged) {
+      if (globalPrivileges.length) statements.push(`REVOKE ${globalPrivileges.join(", ")} ON *.* FROM ${account};`);
+      statements.push(`REVOKE GRANT OPTION ON *.* FROM ${account};`);
     }
-    if (state.isAdmin) {
-      statements.push(`GRANT ALL PRIVILEGES ON *.* TO ${quoteSingle(username)}@${quoteSingle(host)} WITH GRANT OPTION;`);
-    } else {
-      statements.push(`REVOKE ALL PRIVILEGES, GRANT OPTION FROM ${quoteSingle(username)}@${quoteSingle(host)};`);
-    }
-    statements.push("FLUSH PRIVILEGES;");
+    statements.push(...buildMysqlPermissionSql(connection.database, account, before, state.permissions));
     return statements.join("\n");
   }
 
   if (connection.type === "sqlserver") {
-    const statements = [state.canLogin
-      ? `ALTER LOGIN ${quoteSqlServerIdentifier(username)} ENABLE;`
-      : `ALTER LOGIN ${quoteSqlServerIdentifier(username)} DISABLE;`];
-    if (state.password) {
-      statements.push(`ALTER LOGIN ${quoteSqlServerIdentifier(username)} WITH PASSWORD = ${quoteSingle(state.password)};`);
-    }
-    statements.push(state.isAdmin
-      ? `ALTER SERVER ROLE [sysadmin] ADD MEMBER ${quoteSqlServerIdentifier(username)};`
-      : `ALTER SERVER ROLE [sysadmin] DROP MEMBER ${quoteSqlServerIdentifier(username)};`);
+    const login = quoteSqlServerIdentifier(username);
+    const statements: string[] = [];
+    if (loginChanged) statements.push(`ALTER LOGIN ${login} ${state.canLogin ? "ENABLE" : "DISABLE"};`);
+    if (state.password) statements.push(`ALTER LOGIN ${login} WITH PASSWORD = ${quoteSingle(state.password)};`);
+    if (adminChanged) statements.push(`ALTER SERVER ROLE [sysadmin] ${state.isAdmin ? "ADD" : "DROP"} MEMBER ${login};`);
+    statements.push(...buildSqlServerPermissionSql(username, before, state.permissions));
     return statements.join("\n");
   }
 
   return "";
 }
 
-function buildUserEditorSql(connection: Connection, state: UserEditorState) {
-  return state.mode === "create"
-    ? buildCreateUserSql(connection, state)
-    : buildEditUserSql(connection, state);
+async function buildUserEditorSql(connection: Connection, state: UserEditorState) {
+  if (state.mode === "create") return buildCreateUserSql(connection, state);
+  const { original } = state;
+  const globalPrivileges = connection.type === "mysql" && original?.isAdmin && !state.isAdmin
+    ? await listGlobalPrivileges(connection, original.name, original.role)
+    : [];
+  return buildEditUserSql(connection, state, globalPrivileges);
 }
 
-function userEditorFromUser(user: ClusterUserInfo): UserEditorState {
+function userEditorFromUser(user: ClusterUserInfo, permissions: RolePermissions): UserEditorState {
   return {
     mode: "edit",
-    originalName: user.name,
+    original: { ...user, permissions },
     username: user.name,
     host: user.role,
     password: "",
     canLogin: user.canLogin,
     isAdmin: user.isAdmin,
     roleInfo: user.role,
-    permissionPreset: user.isAdmin ? "admin" : "custom",
-    permissions: PRESET_PERMISSIONS.custom,
+    permissions,
   };
 }
 
-function newUserEditor(): UserEditorState {
+function newUserEditor(connection: Connection): UserEditorState {
   return {
     mode: "create",
     username: "",
@@ -281,8 +215,7 @@ function newUserEditor(): UserEditorState {
     canLogin: true,
     isAdmin: false,
     roleInfo: "%",
-    permissionPreset: "viewer",
-    permissions: PRESET_PERMISSIONS.viewer,
+    permissions: { ...NO_PERMISSIONS, granted: presetPermissions(connection.type, "viewer") },
   };
 }
 
@@ -357,13 +290,14 @@ export function ClusterManagerModal({ connection, open, onOpenChange }: Props) {
   });
 
   const userMutation = useMutation({
-    mutationFn: (state: UserEditorState) => {
+    mutationFn: async (state: UserEditorState) => {
       if (!connection) throw new Error(t("cluster.no_active_connection"));
-      const query = buildUserEditorSql(connection, state);
+      const query = await buildUserEditorSql(connection, state);
       if (!query.trim()) {
+        if (connection.type !== "sqlite") return;
         throw new Error(t("cluster.unsupported_user_management"));
       }
-      return executeSql(connection, query);
+      await executeSql(connection, query);
     },
     onSuccess: () => {
       setUserEditor(null);
@@ -372,7 +306,19 @@ export function ClusterManagerModal({ connection, open, onOpenChange }: Props) {
     },
   });
 
-  const loginUsers = useMemo(() => users.filter((user) => user.canLogin), [users]);
+  const loadEditorMutation = useMutation({
+    mutationFn: async (user: ClusterUserInfo) =>
+      connection && connection.type !== "sqlite"
+        ? toRolePermissions(await listRolePermissions(connection, user.name, user.role))
+        : NO_PERMISSIONS,
+  });
+  const { reset: resetEditorLoad } = loadEditorMutation;
+
+  // Every SQL Server entry is a login, and a disabled one must stay listed to be enabled again.
+  const loginUsers = useMemo(
+    () => users.filter((user) => user.canLogin || connection?.type === "sqlserver"),
+    [users, connection?.type]
+  );
 
   const filteredUsers = useMemo(() => {
     const term = search.trim().toLowerCase();
@@ -411,18 +357,22 @@ export function ClusterManagerModal({ connection, open, onOpenChange }: Props) {
   };
 
   const startNewUser = () => {
-    setUserEditor(newUserEditor());
+    if (connection) setUserEditor(newUserEditor(connection));
   };
 
   const startEditUser = (user: ClusterUserInfo) => {
-    setUserEditor(userEditorFromUser(user));
+    // Per-call callbacks are dropped by reset(), so a late answer cannot open the editor on another connection.
+    loadEditorMutation.mutate(user, {
+      onSuccess: (permissions) => setUserEditor(userEditorFromUser(user, permissions)),
+    });
   };
 
   useEffect(() => {
+    resetEditorLoad();
     if (open && connection) {
       setAdminSql(adminTemplate(connection));
     }
-  }, [connection, open]);
+  }, [connection, open, resetEditorLoad]);
 
   useEffect(() => {
     setUsersPage(1);
@@ -432,7 +382,7 @@ export function ClusterManagerModal({ connection, open, onOpenChange }: Props) {
   if (!connection) return null;
 
   const loading = fetchingUsers || fetchingPermissions;
-  const error = usersError || permissionsError;
+  const error = usersError || permissionsError || loadEditorMutation.error;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -562,9 +512,12 @@ export function ClusterManagerModal({ connection, open, onOpenChange }: Props) {
                         size="icon-xs"
                         className="opacity-70 hover:opacity-100"
                         title={t("cluster.edit_user", { name: user.name })}
+                        disabled={loadEditorMutation.isPending}
                         onClick={() => startEditUser(user)}
                       >
-                        <Pencil size={13} />
+                        {loadEditorMutation.isPending && loadEditorMutation.variables === user
+                          ? <RefreshCw size={13} className="animate-spin" />
+                          : <Pencil size={13} />}
                       </Button>
                     </span>
                   </div>
@@ -694,17 +647,27 @@ function UserEditorDialog({
   const applyPreset = (preset: PermissionPreset) => {
     onChange({
       ...state,
-      permissionPreset: preset,
-      permissions: PRESET_PERMISSIONS[preset],
+      permissions: { ...state.permissions, granted: presetPermissions(connection.type, preset), partial: [] },
       isAdmin: preset === "admin",
       canLogin: true,
     });
   };
   const togglePermission = (permission: UserPermission, checked: boolean) => {
-    const next = checked
-      ? Array.from(new Set([...state.permissions, permission]))
-      : state.permissions.filter((item) => item !== permission);
-    update({ permissions: next, permissionPreset: "custom" });
+    const granted = state.permissions.granted.filter((item) => item !== permission);
+    update({
+      permissions: {
+        ...state.permissions,
+        granted: checked ? [...granted, permission] : granted,
+        partial: state.permissions.partial.filter((item) => item !== permission),
+      },
+    });
+  };
+  const activePreset = matchingPreset(connection.type, state.permissions, state.isAdmin);
+  const permissions = supportedPermissions(connection.type);
+  const permissionDescription = (permission: UserPermission) => {
+    if (connection.type === "postgres") return t(`cluster.permission_descriptions.${permission}`);
+    const target = connection.type === "sqlserver" && permission !== "connect" ? "dbo" : connection.database;
+    return t("cluster.privilege_on", { privilege: privilegeName(connection.type, permission), target });
   };
 
   const presetOptions = [
@@ -725,7 +688,7 @@ function UserEditorDialog({
             </div>
             <div className="min-w-0">
               <DialogTitle className="truncate text-[17px] font-semibold tracking-tight">
-                {isCreate ? t("cluster.new_cluster_user") : t("cluster.edit_user", { name: state.originalName })}
+                {isCreate ? t("cluster.new_cluster_user") : t("cluster.edit_user", { name: state.original?.name })}
               </DialogTitle>
               <DialogDescription className="mt-1 truncate text-[12px]">
                 {connection.name} · {connection.database} · {connection.type}
@@ -810,7 +773,7 @@ function UserEditorDialog({
                       onClick={() => applyPreset(preset.value)}
                       className={cn(
                         "rounded-md px-3 py-2 text-left transition-colors hover:bg-background/70",
-                        state.permissionPreset === preset.value && "bg-background text-foreground shadow-sm ring-1 ring-border/60"
+                        activePreset === preset.value && "bg-background text-foreground shadow-sm ring-1 ring-border/60"
                       )}
                     >
                       <span className="block text-[12px] font-medium">{preset.label}</span>
@@ -849,28 +812,27 @@ function UserEditorDialog({
             <section className="min-w-0 space-y-2">
               <div className="flex items-center justify-between">
                 <Label>{t("cluster.specific_permissions")}</Label>
-                <span className="text-[11px] text-muted-foreground">{state.permissions.length}/{PERMISSION_OPTIONS.length}</span>
+                <span className="text-[11px] text-muted-foreground">{state.permissions.granted.length}/{permissions.length}</span>
               </div>
               <div className="grid max-h-[420px] gap-x-5 overflow-auto rounded-lg bg-muted/15 p-3 sm:grid-cols-2 custom-scrollbar">
-                {PERMISSION_OPTIONS.map((permission) => (
-                  <label key={permission.value} className="flex items-start gap-2.5 rounded-md px-2 py-2 text-[12px] hover:bg-background/60">
-                    <Checkbox
-                      checked={state.permissions.includes(permission.value)}
-                      onCheckedChange={(checked) => togglePermission(permission.value, checked === true)}
-                    />
-                    <span className="min-w-0">
-                      <span className="block font-medium text-foreground">{t(`cluster.permission_labels.${permission.labelKey}`)}</span>
-                      <span className="block text-[11px] text-muted-foreground">{t(`cluster.permission_descriptions.${permission.descriptionKey}`)}</span>
-                    </span>
-                  </label>
-                ))}
+                {permissions.map((permission) => {
+                  const partial = state.permissions.partial.includes(permission);
+                  return (
+                    <label key={permission} className="flex items-start gap-2.5 rounded-md px-2 py-2 text-[12px] hover:bg-background/60">
+                      <Checkbox
+                        checked={partial ? "indeterminate" : state.permissions.granted.includes(permission)}
+                        onCheckedChange={(checked) => togglePermission(permission, checked === true)}
+                      />
+                      <span className="min-w-0">
+                        <span className="block font-medium text-foreground">{t(`cluster.permission_labels.${permission}`)}</span>
+                        <span className="block text-[11px] text-muted-foreground">{permissionDescription(permission)}</span>
+                        {partial && <span className="block text-[11px] text-primary">{t("cluster.partial_permission")}</span>}
+                        {state.permissions.global.includes(permission) && <span className="block text-[11px] text-primary">{t("cluster.global_permission")}</span>}
+                      </span>
+                    </label>
+                  );
+                })}
               </div>
-
-              {!isCreate && connection.type === "mysql" && !state.password && !state.isAdmin && (
-                <div className="rounded-md bg-muted/35 px-3 py-2 text-[12px] text-muted-foreground">
-                  For MySQL, saving without a password or admin change may only revoke broad privileges.
-                </div>
-              )}
             </section>
           </div>
 

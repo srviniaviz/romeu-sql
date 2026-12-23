@@ -130,6 +130,31 @@ export interface ClusterPermissionInfo {
   privilege: string;
 }
 
+export type UserPermission =
+  | "connect"
+  | "schemaUsage"
+  | "schemaCreate"
+  | "select"
+  | "insert"
+  | "update"
+  | "delete"
+  | "truncate"
+  | "references"
+  | "trigger"
+  | "sequences";
+
+export interface RolePermissionInfo {
+  permission: UserPermission;
+  /** Granted on every object it applies to. */
+  granted: boolean;
+  /** Granted on some of the objects only. */
+  partial: boolean;
+  /** Granted on every database of the server. */
+  global: boolean;
+  /** MySQL only: the database name exactly as the user's grants spell it. */
+  scope: string | null;
+}
+
 export interface DeleteCascadeImpact {
   constraintName: string;
   sourceTable: string;

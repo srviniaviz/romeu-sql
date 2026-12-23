@@ -616,6 +616,9 @@
     "rows": "Linhas",
     "previous_page": "Página anterior",
     "next_page": "Próxima página",
+    "global_permission": "Concedida também em todos os bancos.",
+    "privilege_on": "{{privilege}} em {{target}}.",
+    "partial_permission": "Concedida só em parte dos objetos.",
     "permission_labels": {
       "connect": "Conectar ao banco",
       "schemaUsage": "Usar schema public",

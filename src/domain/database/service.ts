@@ -15,6 +15,7 @@ import type {
   ExportResult,
   ForeignKeyInfo,
   IndexInfo,
+  RolePermissionInfo,
   RowQueryOptions,
   SchemaDiagramMetadata,
   SchemaDiagramData,
@@ -179,6 +180,16 @@ export async function listClusterUsers(connection: Connection) {
 
 export async function listClusterPermissions(connection: Connection) {
   return dbInvoke<ClusterPermissionInfo[]>("db_list_cluster_permissions", connection);
+}
+
+/** Permissions granted directly to one user. `host` is the MySQL account host. */
+export async function listRolePermissions(connection: Connection, roleName: string, host: string) {
+  return dbInvoke<RolePermissionInfo[]>("db_list_role_permissions", connection, { roleName, host });
+}
+
+/** Server-wide privileges of a MySQL user. */
+export async function listGlobalPrivileges(connection: Connection, user: string, host: string) {
+  return dbInvoke<string[]>("db_list_global_privileges", connection, { user, host });
 }
 
 export async function selectRows(connection: Connection, tableName: string, limit = 100) {

@@ -51,6 +51,8 @@ pub fn run() {
             db::commands::db_benchmark_analyze,
             db::commands::db_list_cluster_users,
             db::commands::db_list_cluster_permissions,
+            db::commands::db_list_role_permissions,
+            db::commands::db_list_global_privileges,
             db::commands::db_select_rows_page,
             db::commands::db_count_rows,
             db::commands::db_explain_rows,
