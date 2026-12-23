@@ -1,4 +1,4 @@
-use super::dialect::connection_string;
+use super::dialect::{self, connection_string};
 use super::types::{ConnectionInput, DbEngine, ExportFormat, JsonRow};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures_util::TryStreamExt;
@@ -181,6 +181,23 @@ impl DbPoolState {
 
     /// Runs one query inside a read-only transaction that is always rolled back.
     /// Returns at most `max_rows` rows and whether more rows were available.
+    pub async fn role_permissions(
+        &self,
+        connection: &ConnectionInput,
+        role_name: &str,
+        host: &str,
+    ) -> Result<Vec<JsonRow>, String> {
+        let literal_database_names = connection.engine == DbEngine::Mysql
+            && self
+                .select(connection, dialect::MYSQL_PARTIAL_REVOKES)
+                .await?
+                .iter()
+                .any(|row| row.values().any(|value| value == "ON"));
+        let sql =
+            dialect::list_role_permissions(connection, role_name, host, literal_database_names)?;
+        self.select(connection, &sql).await
+    }
+
     pub async fn select_read_only(
         &self,
         connection: &ConnectionInput,
@@ -1098,9 +1115,10 @@ mod tests {
         state: &DbPoolState,
         connection: &ConnectionInput,
     ) -> (Vec<String>, Vec<String>) {
-        let sql = crate::db::dialect::list_role_permissions(connection, "romeu_sql_o'role", "")
-            .expect("postgres is supported");
-        let rows = state.select(connection, &sql).await.expect("permissions");
+        let rows = state
+            .role_permissions(connection, "romeu_sql_o'role", "")
+            .await
+            .expect("permissions");
         assert_eq!(rows.len(), 11, "every permission must be answered");
         let names = |key: &str| {
             let mut names: Vec<String> = rows
@@ -1210,9 +1228,10 @@ mod tests {
             ..admin.clone()
         };
         let read = || async {
-            let sql = crate::db::dialect::list_role_permissions(&connection, r"romeu_o'r\ole", "%")
-                .expect("mysql is supported");
-            let rows = state.select(&connection, &sql).await.expect("permissions");
+            let rows = state
+                .role_permissions(&connection, r"romeu_o'r\ole", "%")
+                .await
+                .expect("permissions");
             assert_eq!(rows.len(), 7, "every permission must be answered");
             let names = |key: &str| {
                 let mut names: Vec<String> = rows
@@ -1292,17 +1311,25 @@ mod tests {
         assert_eq!(granted, ["update"]);
         assert_eq!(scope, escaped);
 
+        // MariaDB does not have this setting. Where it is on, only the plain name works.
+        let has_setting = !state
+            .select(&connection, dialect::MYSQL_PARTIAL_REVOKES)
+            .await
+            .expect("setting")
+            .is_empty();
+        if has_setting {
+            run_all(&state, &admin, &["SET GLOBAL partial_revokes = ON"]).await;
+            let (granted, _, scope) = read().await;
+            run_all(&state, &admin, &["SET GLOBAL partial_revokes = OFF"]).await;
+            assert_eq!(granted, ["select"]);
+            assert_eq!(scope, "romeu_sql_roles");
+        }
+
         let users = crate::db::dialect::list_cluster_users(&connection);
         let users = state.select(&connection, &users).await.expect("users");
         assert!(users
             .iter()
             .any(|row| row["name"] == json!(r"romeu_o'r\ole") && row["role"] == json!("%")));
-
-        let permissions = crate::db::dialect::list_cluster_permissions(&connection);
-        let permissions = state.select(&connection, &permissions).await.expect("list");
-        assert!(permissions
-            .iter()
-            .any(|row| row["principal"] == json!(r"'romeu_o'r\ole'@'%'")));
 
         let permissions = crate::db::dialect::list_cluster_permissions(&connection);
         let permissions = state

@@ -526,10 +526,7 @@ pub async fn db_list_role_permissions(
 ) -> DbResult<Vec<RolePermissionInfo>> {
     with_query_timeout(query_timeout_ms, async {
         let rows = state
-            .select(
-                &connection,
-                &dialect::list_role_permissions(&connection, &role_name, &host)?,
-            )
+            .role_permissions(&connection, &role_name, &host)
             .await?;
         Ok(rows.iter().map(normalize_role_permission).collect())
     })

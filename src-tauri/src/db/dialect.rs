@@ -630,6 +630,10 @@ pub fn list_global_privileges(
     }
 }
 
+/// With `partial_revokes` on, MySQL reads `_` and `%` in a grant literally, so escaping them
+/// would name another database. `SHOW` answers with no row where the setting does not exist.
+pub const MYSQL_PARTIAL_REVOKES: &str = "SHOW VARIABLES LIKE 'partial_revokes'";
+
 /// Lists what the user editor can change: direct grants only, because access inherited
 /// from PUBLIC or another role would stay after a REVOKE. When `public` has no table or
 /// sequence yet, the default privileges of the connected user answer for them.
@@ -637,6 +641,7 @@ pub fn list_role_permissions(
     connection: &ConnectionInput,
     role_name: &str,
     host: &str,
+    literal_database_names: bool,
 ) -> Result<String, String> {
     match connection.engine {
         DbEngine::Postgres => Ok(format!(
@@ -672,7 +677,11 @@ SELECT permission, bool_and(held) as granted, bool_or(held) AND NOT bool_and(hel
             let grantee = mysql_grantee(role_name, host);
             // `_` and `%` are wildcards in a grant, so one database can be spelled escaped or not.
             // The server applies the escaped entry when both exist, so that is the one to read.
-            let escaped = r"REPLACE(REPLACE(DATABASE(), '_', '\\_'), '%', '\\%')";
+            let escaped = if literal_database_names {
+                "DATABASE()"
+            } else {
+                r"REPLACE(REPLACE(DATABASE(), '_', '\\_'), '%', '\\%')"
+            };
             Ok(format!(
                 r#"SELECT w.permission,
   EXISTS (SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES WHERE {grantee} AND TABLE_SCHEMA = s.scope AND PRIVILEGE_TYPE = w.privilege) as granted,

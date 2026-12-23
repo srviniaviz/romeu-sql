@@ -84,6 +84,28 @@ it("keeps the permissions of a MySQL user when only the password changes", async
   await waitFor(() => expect(executeSql).toHaveBeenCalledWith(mysql, "ALTER USER 'walker'@'10.0.0.%' IDENTIFIED BY 'new';"));
 });
 
+it("creates a MySQL user with the database name spelled as the server expects", async () => {
+  const mysql = { ...connection, type: "mysql", database: "my_db" } as Connection;
+  vi.mocked(listRolePermissions).mockResolvedValue([
+    { permission: "select", granted: false, partial: false, global: false, scope: "my_db" },
+  ]);
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ClusterManagerModal connection={mysql} open onOpenChange={() => {}} />
+    </QueryClientProvider>
+  );
+  fireEvent.mouseDown(await screen.findByRole("tab", { name: /cluster.users/ }), { button: 0 });
+  fireEvent.click(await screen.findByText("cluster.new_user"));
+  fireEvent.change(await screen.findByPlaceholderText("analyst"), { target: { value: "ana" } });
+  fireEvent.change(screen.getByPlaceholderText("cluster.set_initial_password"), { target: { value: "x" } });
+  fireEvent.click(screen.getByRole("button", { name: /cluster.create_user/ }));
+
+  await waitFor(() => expect(executeSql).toHaveBeenCalledWith(mysql, [
+    "CREATE USER 'ana'@'%' IDENTIFIED BY 'x';",
+    "GRANT SELECT ON `my_db`.* TO 'ana'@'%';",
+  ].join("\n")));
+});
+
 it("removes MySQL admin by naming the privileges, so grants on other databases survive", async () => {
   const mysql = { ...connection, type: "mysql" } as Connection;
   vi.mocked(listClusterUsers).mockResolvedValueOnce([{ name: "walker", role: "%", canLogin: true, isAdmin: true }]);

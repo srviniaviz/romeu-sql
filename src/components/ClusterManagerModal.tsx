@@ -101,7 +101,7 @@ function adminTemplate(connection: Connection) {
   return "-- SQLite does not have cluster users. Use file permissions outside the database.";
 }
 
-function buildCreateUserSql(connection: Connection, state: UserEditorState) {
+function buildCreateUserSql(connection: Connection, state: UserEditorState, before: RolePermissions) {
   const username = state.username.trim();
   const host = state.host.trim() || "%";
   const password = state.password;
@@ -120,7 +120,7 @@ function buildCreateUserSql(connection: Connection, state: UserEditorState) {
     return [
       `CREATE USER ${account} IDENTIFIED BY ${quoteMysqlString(password || "change-me")};`,
       ...(state.isAdmin ? [`GRANT ALL PRIVILEGES ON *.* TO ${account} WITH GRANT OPTION;`] : []),
-      ...buildMysqlPermissionSql(connection.database, account, NO_PERMISSIONS, state.permissions),
+      ...buildMysqlPermissionSql(connection.database, account, before, state.permissions),
     ].join("\n");
   }
 
@@ -184,7 +184,13 @@ function buildEditUserSql(connection: Connection, state: UserEditorState, global
 }
 
 async function buildUserEditorSql(connection: Connection, state: UserEditorState) {
-  if (state.mode === "create") return buildCreateUserSql(connection, state);
+  if (state.mode === "create") {
+    // How a MySQL grant must spell the database name depends on the server.
+    const scope = connection.type === "mysql"
+      ? toRolePermissions(await listRolePermissions(connection, state.username.trim(), state.host.trim() || "%")).scope
+      : null;
+    return buildCreateUserSql(connection, state, { ...NO_PERMISSIONS, scope });
+  }
   const { original } = state;
   const globalPrivileges = connection.type === "mysql" && original?.isAdmin && !state.isAdmin
     ? await listGlobalPrivileges(connection, original.name, original.role)
