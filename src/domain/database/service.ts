@@ -20,6 +20,7 @@ import type {
   SchemaDiagramMetadata,
   SchemaDiagramData,
   TableDiagnosis,
+  TableTrigger,
   TableInfo,
 } from "./types";
 
@@ -271,6 +272,10 @@ export async function loadSchemaDiagram(connection: Connection, tables: TableInf
 
 export async function listIndexes(connection: Connection, tableName: string) {
   return dbInvoke<IndexInfo[]>("db_list_indexes", connection, { tableName });
+}
+
+export async function listTriggers(connection: Connection, tableName: string) {
+  return dbInvoke<TableTrigger[]>("db_list_triggers", connection, { tableName });
 }
 
 export async function listDeleteCascadeImpacts(connection: Connection, tableName: string) {

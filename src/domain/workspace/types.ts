@@ -5,7 +5,7 @@ export const METRICS_TAB_ID = "metrics";
 
 export type WorkspaceTabType = "table";
 export type DataViewMode = "list" | "json" | "table";
-export type DataTab = "rows" | "query" | "schema" | "indexes" | "diagnosis";
+export type DataTab = "rows" | "query" | "schema" | "indexes" | "triggers" | "diagnosis";
 export type ConsoleTab = "editor" | "history";
 export type WorkspaceOperation =
   | "execute"

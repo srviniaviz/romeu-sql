@@ -11,6 +11,7 @@ import { SqlConsole } from "./explorer/SqlConsole";
 import { TableBrowser } from "./explorer/TableBrowser";
 import { MetricsView } from "./metrics/MetricsView";
 import { TableDiagnosisView } from "./explorer/TableDiagnosisView";
+import { TableTriggersView } from "./explorer/TableTriggersView";
 import { DataPreview } from "./explorer/DataPreview";
 import { SchemaDiagram } from "./explorer/SchemaDiagram";
 import { toast } from "@/components/ui/toast";
@@ -606,6 +607,9 @@ export function DatabaseExplorer({
             columns={columns}
             foreignKeys={foreignKeys}
             indexes={indexes}
+            triggers={connection.type !== "sqlserver" && (
+              <TableTriggersView connection={connection} tableName={selectedTable} />
+            )}
             diagnosis={connection.type === "postgres" && (
               <TableDiagnosisView connection={connection} tableName={selectedTable} />
             )}

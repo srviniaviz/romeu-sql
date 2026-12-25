@@ -60,6 +60,7 @@ pub fn run() {
             db::commands::db_list_foreign_keys,
             db::commands::db_load_schema_diagram,
             db::commands::db_list_indexes,
+            db::commands::db_list_triggers,
             db::commands::db_list_delete_cascade_impacts,
             db::commands::db_execute_sql,
             db::commands::db_select_query,

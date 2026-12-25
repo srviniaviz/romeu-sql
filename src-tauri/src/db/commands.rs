@@ -706,6 +706,20 @@ pub async fn db_list_indexes(
 }
 
 #[tauri::command]
+pub async fn db_list_triggers(
+    state: State<'_, DbPoolState>,
+    connection: ConnectionInput,
+    query_timeout_ms: Option<u64>,
+    table_name: String,
+) -> DbResult<Vec<JsonRow>> {
+    with_query_timeout(query_timeout_ms, async {
+        let sql = dialect::list_triggers(&connection, &table_name)?;
+        state.select(&connection, &sql).await
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn db_list_delete_cascade_impacts(
     state: State<'_, DbPoolState>,
     connection: ConnectionInput,

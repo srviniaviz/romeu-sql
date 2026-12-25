@@ -78,6 +78,24 @@ export interface BenchmarkTableResult {
   notes: BenchmarkNote[];
 }
 
+/** Fields the engine does not report are missing. */
+export interface TableTrigger {
+  name: string;
+  definition: string;
+  timing?: string;
+  events?: string;
+  level?: "row" | "statement";
+  status?: "enabled" | "disabled" | "replica";
+  functionName?: string;
+  functionSource?: string;
+  /** How many triggers use the function. `calls` and `totalMs` add all of them up. */
+  functionTriggers?: number;
+  calls?: number | null;
+  totalMs?: number | null;
+  /** PostgreSQL `track_functions`: without it, the server does not count calls. */
+  tracking?: "none" | "pl" | "all";
+}
+
 /** Statistics PostgreSQL keeps for one table. Counters restart at `statsReset`. */
 export interface TableDiagnosis {
   liveRows: number;

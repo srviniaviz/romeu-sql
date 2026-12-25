@@ -932,6 +932,22 @@ mod tests {
             .expect("read rows");
         assert_eq!(rows.len(), 3);
 
+        state
+            .execute(
+                &connection,
+                "CREATE TRIGGER on_item AFTER INSERT ON romeu_sql_ro_items BEGIN SELECT 1; END",
+                &[],
+            )
+            .await
+            .expect("create trigger");
+        let triggers = triggers(&state, &connection, "romeu_sql_ro_items").await;
+        assert_eq!(triggers.len(), 1);
+        assert_eq!(triggers[0]["name"], json!("on_item"));
+        assert!(triggers[0]["definition"]
+            .as_str()
+            .unwrap()
+            .ends_with("SELECT 1; END"));
+
         for reader in state.sqlite_readers.read().await.values() {
             reader.close().await;
         }
@@ -1102,6 +1118,90 @@ mod tests {
             .execute(&connection, "DROP TABLE romeu_sql_ci_items", &[])
             .await
             .expect("drop test table");
+    }
+
+    async fn triggers(
+        state: &DbPoolState,
+        connection: &ConnectionInput,
+        table: &str,
+    ) -> Vec<JsonRow> {
+        let sql = dialect::list_triggers(connection, table).expect("supported engine");
+        state.select(connection, &sql).await.expect("triggers")
+    }
+
+    #[tokio::test]
+    async fn postgres_pool_lists_triggers_when_enabled() {
+        let Some(admin) = postgres_connection_from_env() else {
+            return;
+        };
+        let state = DbPoolState::new();
+        let cleanup = ["DROP DATABASE IF EXISTS romeu_sql_triggers WITH (FORCE)"];
+        run_all(&state, &admin, &cleanup).await;
+        run_all(
+            &state,
+            &admin,
+            &[
+                "CREATE DATABASE romeu_sql_triggers",
+                "ALTER DATABASE romeu_sql_triggers SET track_functions = 'pl'",
+            ],
+        )
+        .await;
+        let connection = ConnectionInput {
+            database: "romeu_sql_triggers".into(),
+            ..admin.clone()
+        };
+        run_all(
+            &state,
+            &connection,
+            &[
+                "CREATE TABLE \"o'rders\" (id INT PRIMARY KEY)",
+                // A foreign key creates internal triggers on both tables; they must stay hidden.
+                "CREATE TABLE lines (order_id INT REFERENCES \"o'rders\") PARTITION BY RANGE (order_id)",
+                "CREATE TABLE lines_1 PARTITION OF lines FOR VALUES FROM (0) TO (100)",
+                "CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'",
+                "CREATE TRIGGER a_touch BEFORE INSERT OR UPDATE ON \"o'rders\" FOR EACH ROW EXECUTE FUNCTION touch()",
+                "CREATE TRIGGER b_off AFTER TRUNCATE ON \"o'rders\" FOR EACH STATEMENT EXECUTE FUNCTION touch()",
+                "ALTER TABLE \"o'rders\" DISABLE TRIGGER b_off",
+                "CREATE TRIGGER c_lines AFTER DELETE ON lines FOR EACH ROW EXECUTE FUNCTION touch()",
+                "INSERT INTO \"o'rders\" VALUES (1), (2)",
+            ],
+        )
+        .await;
+
+        let rows = triggers(&state, &connection, "o'rders").await;
+        let field = |key: &str| rows.iter().map(|row| row[key].clone()).collect::<Vec<_>>();
+        assert_eq!(field("name"), ["a_touch", "b_off"]);
+        assert_eq!(field("timing"), ["BEFORE", "AFTER"]);
+        assert_eq!(field("events"), ["INSERT, UPDATE", "TRUNCATE"]);
+        assert_eq!(field("level"), ["row", "statement"]);
+        assert_eq!(field("status"), ["enabled", "disabled"]);
+        assert_eq!(field("functionTriggers"), [4, 4]);
+        assert_eq!(rows[0]["functionName"], json!("public.touch"));
+        assert_eq!(rows[0]["tracking"], json!("pl"));
+        assert!(rows[0]["functionSource"]
+            .as_str()
+            .unwrap()
+            .contains("RETURN NEW"));
+        for table in ["lines", "lines_1"] {
+            let rows = triggers(&state, &connection, table).await;
+            assert_eq!(rows.len(), 1, "{table}");
+            assert_eq!(rows[0]["name"], json!("c_lines"));
+        }
+
+        // The server reports the counters with a small delay.
+        let mut counted = Value::Null;
+        for _ in 0..50 {
+            let row = triggers(&state, &connection, "o'rders").await.remove(0);
+            counted = row["calls"].clone();
+            if counted == json!(2) {
+                assert!(row["totalMs"].is_number());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert_eq!(counted, json!(2));
+
+        run_all(&state, &admin, &cleanup).await;
     }
 
     async fn run_all(state: &DbPoolState, connection: &ConnectionInput, statements: &[&str]) {
@@ -1324,6 +1424,28 @@ mod tests {
             assert_eq!(granted, ["select"]);
             assert_eq!(scope, "romeu_sql_roles");
         }
+
+        // The app sends statements prepared, and the server refuses CREATE TRIGGER that way.
+        let Ok(DatabasePool::Mysql(pool)) = state.get(&connection).await else {
+            panic!("mysql pool");
+        };
+        run_all(&state, &connection, &["CREATE TABLE `it's` (id INT)"]).await;
+        for sql in [
+            "CREATE TRIGGER `on``item` BEFORE INSERT ON `it's` FOR EACH ROW BEGIN SET NEW.id = 2; END",
+            "CREATE TRIGGER after_item AFTER DELETE ON `it's` FOR EACH ROW SET @x = 1",
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.expect(sql);
+        }
+        let rows = triggers(&state, &connection, "it's").await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["name"], json!("on`item"));
+        assert_eq!(rows[0]["timing"], json!("BEFORE"));
+        assert_eq!(rows[0]["events"], json!("INSERT"));
+        assert_eq!(
+            rows[0]["definition"],
+            json!("CREATE TRIGGER `on``item` BEFORE INSERT ON `it's` FOR EACH ROW BEGIN SET NEW.id = 2; END")
+        );
+        assert_eq!(rows[1]["events"], json!("DELETE"));
 
         let users = crate::db::dialect::list_cluster_users(&connection);
         let users = state.select(&connection, &users).await.expect("users");

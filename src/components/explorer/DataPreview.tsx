@@ -35,6 +35,7 @@ interface DataPreviewProps {
   columns?: ColumnInfo[];
   foreignKeys?: ForeignKeyInfo[];
   indexes?: IndexInfo[];
+  triggers?: ReactNode;
   diagnosis?: ReactNode;
   deleteCascadeImpacts?: DeleteCascadeImpact[];
   loadingDeleteCascadeImpacts?: boolean;
@@ -95,6 +96,7 @@ export function DataPreview({
   columnCount = 0,
   columns: schemaColumns = [],
   indexes = [],
+  triggers,
   diagnosis,
   deleteCascadeImpacts = [],
   loadingDeleteCascadeImpacts = false,
@@ -237,6 +239,7 @@ export function DataPreview({
     { id: "query", label: t("data_preview.query") },
     { id: "schema", label: t("data_preview.schema"), count: columnCount },
     { id: "indexes", label: t("data_preview.indexes"), count: indexes.length },
+    ...(triggers ? [{ id: "triggers" as const, label: t("triggers.title") }] : []),
     ...(diagnosis ? [{ id: "diagnosis" as const, label: t("diagnosis.title") }] : []),
   ];
 
@@ -321,6 +324,8 @@ export function DataPreview({
           />
         ) : activeTab === "schema" ? (
           <SchemaTab tableName={selectedTable} columns={schemaColumns} indexes={indexes} />
+        ) : activeTab === "triggers" ? (
+          triggers
         ) : activeTab === "diagnosis" ? (
           diagnosis
         ) : activeTab === "indexes" ? (

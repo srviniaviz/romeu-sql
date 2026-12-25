@@ -578,6 +578,26 @@ pub fn diagnose_table(connection: &ConnectionInput, table_name: &str) -> Result<
     }
 }
 
+/// One row per trigger. PostgreSQL also reports how often the trigger function ran, when the
+/// server tracks functions; those counters are per function, not per trigger.
+pub fn list_triggers(connection: &ConnectionInput, table_name: &str) -> Result<String, String> {
+    let table = table_name.replace('\'', "''");
+    match connection.engine {
+        // Copies on partitions are "internal" before PostgreSQL 15, but belong to no constraint.
+        DbEngine::Postgres => Ok(format!(
+            r#"SELECT t.tgname as "name", CASE WHEN t.tgtype & 2 > 0 THEN 'BEFORE' WHEN t.tgtype & 64 > 0 THEN 'INSTEAD OF' ELSE 'AFTER' END as "timing", concat_ws(', ', CASE WHEN t.tgtype & 4 > 0 THEN 'INSERT' END, CASE WHEN t.tgtype & 16 > 0 THEN 'UPDATE' END, CASE WHEN t.tgtype & 8 > 0 THEN 'DELETE' END, CASE WHEN t.tgtype & 32 > 0 THEN 'TRUNCATE' END) as "events", CASE WHEN t.tgtype & 1 > 0 THEN 'row' ELSE 'statement' END as "level", CASE t.tgenabled WHEN 'D' THEN 'disabled' WHEN 'R' THEN 'replica' ELSE 'enabled' END as "status", pg_get_triggerdef(t.oid, true) as "definition", format('%I.%I', fn.nspname, p.proname) as "functionName", pg_get_functiondef(p.oid) as "functionSource", (SELECT COUNT(*) FROM pg_trigger o WHERE o.tgfoid = t.tgfoid AND (NOT o.tgisinternal OR o.tgconstraint = 0)) as "functionTriggers", s.calls as "calls", s.total_time as "totalMs", current_setting('track_functions') as "tracking" FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_proc p ON p.oid = t.tgfoid JOIN pg_namespace fn ON fn.oid = p.pronamespace LEFT JOIN pg_stat_user_functions s ON s.funcid = p.oid WHERE n.nspname = 'public' AND c.relname = '{table}' AND (NOT t.tgisinternal OR t.tgconstraint = 0) ORDER BY t.tgname"#
+        )),
+        DbEngine::Mysql => Ok(format!(
+            "SELECT CAST(TRIGGER_NAME AS CHAR) as name, CAST(ACTION_TIMING AS CHAR) as timing, CAST(EVENT_MANIPULATION AS CHAR) as events, 'row' as level, CAST(CONCAT('CREATE TRIGGER `', REPLACE(TRIGGER_NAME, '`', '``'), '` ', ACTION_TIMING, ' ', EVENT_MANIPULATION, ' ON `', REPLACE(EVENT_OBJECT_TABLE, '`', '``'), '` FOR EACH ROW ', ACTION_STATEMENT) AS CHAR) as definition FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = '{}' ORDER BY ACTION_TIMING = 'BEFORE' DESC, EVENT_MANIPULATION, ACTION_ORDER",
+            table.replace('\\', "\\\\")
+        )),
+        DbEngine::Sqlite => Ok(format!(
+            "SELECT name, sql as definition FROM sqlite_master WHERE type = 'trigger' AND tbl_name = '{table}' COLLATE NOCASE ORDER BY name"
+        )),
+        DbEngine::Sqlserver => Err("Triggers are not available for SQL Server.".into()),
+    }
+}
+
 pub fn database_size(connection: &ConnectionInput) -> String {
     match connection.engine {
         DbEngine::Postgres => "SELECT pg_database_size(current_database()) AS \"totalBytes\"".into(),
@@ -978,6 +998,20 @@ mod tests {
             ..connection
         };
         assert!(diagnose_table(&sqlite, "users").is_err());
+    }
+
+    #[test]
+    fn triggers_escape_the_table_name() {
+        let postgres = postgres_connection();
+        let sql = list_triggers(&postgres, "it's").expect("sql");
+        assert!(sql.contains("c.relname = 'it''s'"));
+
+        let mysql = ConnectionInput {
+            engine: DbEngine::Mysql,
+            ..postgres
+        };
+        let sql = list_triggers(&mysql, r"it\'s").expect("sql");
+        assert!(sql.contains(r"EVENT_OBJECT_TABLE = 'it\\''s'"));
     }
 
     #[test]
